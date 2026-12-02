@@ -25,4 +25,11 @@ check("else the newest available iOS runtime", hm.pick_sim_runtime([R("26.4"), R
 check("27.10 beats 27.2 by number, not text", hm.pick_sim_runtime([R("27.2"), R("27.10")]) == "com.apple.CoreSimulator.SimRuntime.iOS-27-10")
 check("watchOS/tvOS never chosen", hm.pick_sim_runtime([{"identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-12-0", "version": "12.0", "isAvailable": True}]) == hm.LEGACY_SIM_RUNTIME)
 check("none at all: the legacy id (the lease says Invalid runtime, as before)", hm.pick_sim_runtime([]) == hm.LEGACY_SIM_RUNTIME)
+# 0.23.1: Xcode 27's device-specific runtime (iPhone Duo only) is never the pick for an iPhone 16.
+DUO = {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4", "version": "27.2", "isAvailable": True,
+       "supportedDeviceTypes": [{"name": "iPhone Duo"}]}
+PLAIN = {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2", "version": "27.2", "isAvailable": True,
+         "supportedDeviceTypes": [{"name": "iPhone 16"}, {"name": "iPhone 18 Pro"}]}
+check("a device-specific runtime that can't run the device is skipped", hm.pick_sim_runtime([DUO, PLAIN], device="iPhone 16") == PLAIN["identifier"])
+check("same version: the plain identifier first, even with no device lists", hm.pick_sim_runtime([{**DUO, "supportedDeviceTypes": []}, {**PLAIN, "supportedDeviceTypes": []}]) == PLAIN["identifier"])
 sys.exit(1 if failed else 0)

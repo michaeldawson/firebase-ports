@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.22.0"
+VERSION = "0.23.0"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -170,8 +170,42 @@ NOT_EMULATORS = ("singleProjectMode", "extensions")
 ANDROID_CONSOLE_FIRST = int(os.environ.get("FBPORTS_ANDROID_CONSOLE_FIRST", "5554"))
 ANDROID_CONSOLE_LAST = int(os.environ.get("FBPORTS_ANDROID_CONSOLE_LAST", "5584"))
 DEFAULT_SIM_DEVICE = os.environ.get("FBPORTS_SIM_DEVICE", "iPhone 16")
-DEFAULT_SIM_RUNTIME = os.environ.get("FBPORTS_SIM_RUNTIME",
-                                     "com.apple.CoreSimulator.SimRuntime.iOS-18-2")
+# WHICH iOS RUNTIME A LEASED SIMULATOR IS MADE ON (0.23.0). It was pinned to
+# iOS 18.2 unless FBPORTS_SIM_RUNTIME said otherwise, and Xcode 27 no longer
+# offers 18.2 for download: a Mac on Xcode 27 with no runtimes (Michael's
+# laptop, 2026-12-01) failed every lease "simctl create failed (iPhone 16 /
+# …iOS-18-2): Invalid runtime" — SSB's Guided Reviews and Impulse's CI alike —
+# and SSB's own installer (bin/ios-runtime-setup) latched on "iOS 18.2 is not
+# available for download". Now: FBPORTS_SIM_RUNTIME when set; else iOS 18.2
+# when this Mac has it (the fleet's long-standing runtime, so boxes that work
+# keep working); else the newest available iOS runtime this Mac has.
+LEGACY_SIM_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-18-2"
+DEFAULT_SIM_RUNTIME = os.environ.get("FBPORTS_SIM_RUNTIME", LEGACY_SIM_RUNTIME)
+
+
+def pick_sim_runtime(runtimes, pinned=None):
+    """The runtime to make a simulator on, from `simctl list runtimes -j`'s list. Pure."""
+    if pinned:
+        return pinned
+    ios = [r for r in (runtimes or []) if isinstance(r, dict) and r.get("isAvailable")
+           and str(r.get("identifier", "")).startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
+    if any(r.get("identifier") == LEGACY_SIM_RUNTIME for r in ios):
+        return LEGACY_SIM_RUNTIME
+    if not ios:
+        return LEGACY_SIM_RUNTIME
+    ver = lambda r: tuple(int(x) for x in re.findall(r"\d+", str(r.get("version") or r.get("identifier", ""))))
+    return max(ios, key=ver)["identifier"]
+
+
+def default_sim_runtime():
+    pinned = os.environ.get("FBPORTS_SIM_RUNTIME")
+    if pinned:
+        return pinned
+    try:
+        out = subprocess.run(["xcrun", "simctl", "list", "runtimes", "-j"], capture_output=True, text=True, timeout=30).stdout
+        return pick_sim_runtime(json.loads(out or "{}").get("runtimes", []))
+    except Exception:
+        return LEGACY_SIM_RUNTIME
 DEFAULT_TTL = 3600
 RECLAIM_GRACE = int(os.environ.get("FBPORTS_RECLAIM_GRACE", "45"))
 # A reserved block whose OWNER is alive gets a much longer grace: its caller
@@ -1412,7 +1446,7 @@ class Broker:
                     l["booting_since"], l["sim_name"] = time.time(), sim_name
             try:
                 sim_udid = _sim_create_boot(sim_device or DEFAULT_SIM_DEVICE,
-                                            sim_runtime or DEFAULT_SIM_RUNTIME, sim_name)
+                                            sim_runtime or default_sim_runtime(), sim_name)
             except Exception:
                 # Don't leak the emulators we just booted if the sim fails.
                 with self.lock:
@@ -1490,7 +1524,7 @@ class Broker:
         try:
             if sim:
                 sim_udid = _sim_create_boot(sim_device or DEFAULT_SIM_DEVICE,
-                                            sim_runtime or DEFAULT_SIM_RUNTIME, sim_name)
+                                            sim_runtime or default_sim_runtime(), sim_name)
                 rec["sim_udid"] = sim_udid
             # --spawn: the DAEMON runs the lease's process (Metro, a dev server…),
             # so it survives the calling shell/agent/session. Its pid is the

@@ -94,7 +94,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.23.1"
+VERSION = "0.23.2"
 
 # Overridable for tests / parallel installs; default is the shared user daemon.
 # The dir keeps the old "firebase-ports" name: pre-rename binaries still installed
@@ -105,6 +105,24 @@ LEDGER = STATE_DIR / "ledger.json"
 # Per-suite TMPDIR for the emulator process (see EmulatorPool._boot).
 def _suite_tmpdir(label):
     return STATE_DIR / "tmp" / str(label)
+
+
+def _exec_private_tmpdir(env, script, suite_tmp):
+    """`exec`'s env and script: the emulators get a private TMPDIR, the script
+    gets the caller's back.
+
+    firebase-tools keeps the Storage emulator's blobs at
+    `${os.tmpdir()}/firebase/storage/blobs` and rm -rf's that dir on stop, so an
+    `exec` suite on the shared TMPDIR wiped every other suite's uploads on the
+    box when it ended, and was wiped by theirs (impulse-functions integration
+    tests: ENOENT in Persistence.appendBytes, "Internal error" in every
+    account-merge upload, 2026-12-03). `emulators:exec` runs the script through a
+    shell as its child, so the script would inherit the private dir too; it is
+    prefixed to restore the caller's own (a jest cache under TMPDIR stays warm)."""
+    import shlex
+    orig = env.get("TMPDIR")
+    restore = f"export TMPDIR={shlex.quote(orig)}; " if orig else "unset TMPDIR; "
+    return {**env, "TMPDIR": str(suite_tmp)}, restore + script
 BROKER_HOST, BROKER_PORT = "127.0.0.1", int(os.environ.get("FBPORTS_PORT", "4999"))
 # Blocks of 20 ports, 11000-14999 by default. Overridable so an isolated test
 # daemon (FBPORTS_PORT + FBPORTS_STATE_DIR) can also use a DISJOINT pool — its
@@ -2543,16 +2561,21 @@ def main():
             _call("POST", "/release", {"leaseId": lid})
             print(f"exec failed: {e}", file=sys.stderr)
             sys.exit(1)
+        suite_tmp = _suite_tmpdir(f"exec-{lid}")
         try:
+            suite_tmp.mkdir(parents=True, exist_ok=True)
+            # The project's env beats the caller's AMBIENT env here: a key
+            # exported in some shell for a one-off script is exactly what
+            # harbormaster.env exists to keep out of the suite (project_env).
+            env, script = _exec_private_tmpdir(
+                {**os.environ, **_with_ports(project_env(cwd), _block_ports(base))}, script, suite_tmp)
             run = ["firebase", "emulators:exec", "--config", tmp]
             if only:
                 run += ["--only", ",".join(only)]
             run.append(script)
-            # The project's env beats the caller's AMBIENT env here: a key
-            # exported in some shell for a one-off script is exactly what
-            # harbormaster.env exists to keep out of the suite (project_env).
-            rc = subprocess.call(run, cwd=cwd, env={**os.environ, **_with_ports(project_env(cwd), _block_ports(base))})
+            rc = subprocess.call(run, cwd=cwd, env=env)
         finally:
+            shutil.rmtree(suite_tmp, ignore_errors=True)
             try:
                 _call("POST", "/release", {"leaseId": lid})
             except OSError:
